@@ -1,39 +1,52 @@
 #pragma once
 #include <Arduino.h>
+#include <BLEDevice.h>
+#include <BLEServer.h>
+#include <BLEUtils.h>
+#include <BLE2902.h>
 
-// =====================================================================
-//  Bluetooth LE service for the Dust + Gas Monitor.
-//
-//  The portal connects to this, subscribes to one characteristic, and
-//  gets an 11-byte frame every time the sketch prints a block.
-//  Frame layout: see BLE.md (or frame note at the bottom of this file).
-//
-//  Uses the BLE stack that ships inside the ESP32 Arduino core, so
-//  there is nothing to add to platformio.ini.
-// =====================================================================
-
-// Advertise as "DustMon-<4 digits>". Change the number per unit.
-void bleBegin(const char *deviceName);
-
-// True while a browser or phone is connected.
-bool bleConnected();
-
-// Send one reading. Call it exactly where the sketch prints its block.
-//   dustUgm3  0..1500
-//   gasPct    0..100, or -1 when the gas sensor gives no signal
-//   tempC     may be NAN if the DHT has never read
-//   rhPct     may be NAN
-//   warmingUp true while the dust baseline is still filling
-void blePublish(float dustUgm3, float gasPct, float tempC, float rhPct, bool warmingUp);
-
-// ---------------------------------------------------------------------
-//  Frame: 11 bytes, little-endian, one BLE notification
-//    [0]      0xA5 magic, lets the portal resync after a dropped frame
-//    [1]      seq, wraps at 256
-//    [2..3]   dust_ugm3   uint16
-//    [4]      gas_pct     uint8, 0xFF = no signal
-//    [5..6]   temp_c_x100 int16, -32768 = no reading
-//    [7..8]   rh_x100     uint16, 0xFFFF = no reading
-//    [9]      flags       bit0 warming up, bit1 gas valid
-//    [10]     crc8 over bytes 0..9, polynomial 0x07
-// ---------------------------------------------------------------------
+// BLE GATT protocol consumed by frontend/src/lib/dustmon-ble.js.
+// Frame: A5, seq, dustLE16, gasPct, tempCentiLE16, humidityCentiLE16, flags, CRC8.
+static BLECharacteristic *dustFrameCharacteristic = nullptr;
+static uint8_t dustFrameSequence = 0;
+static uint8_t dustCrc8(const uint8_t *data, size_t length) {
+  uint8_t crc = 0;
+  for (size_t i = 0; i < length; ++i) {
+    crc ^= data[i];
+    for (int bit = 0; bit < 8; ++bit)
+      crc = (crc & 0x80) ? (uint8_t)((crc << 1) ^ 0x07) : (uint8_t)(crc << 1);
+  }
+  return crc;
+}
+inline void bleBegin(const char *deviceName) {
+  BLEDevice::init(deviceName);
+  BLEServer *server = BLEDevice::createServer();
+  BLEService *service = server->createService("6d757374-0000-4d6f-6e00-000000000000");
+  dustFrameCharacteristic = service->createCharacteristic(
+    "6d757374-0001-4d6f-6e00-000000000001",
+    BLECharacteristic::PROPERTY_READ | BLECharacteristic::PROPERTY_NOTIFY
+  );
+  dustFrameCharacteristic->addDescriptor(new BLE2902());
+  service->start();
+  BLEAdvertising *advertising = BLEDevice::getAdvertising();
+  advertising->addServiceUUID(service->getUUID());
+  advertising->setScanResponse(true);
+  BLEDevice::startAdvertising();
+}
+inline void blePublish(float dustUgm3, float gasPct, float tempC, float rhPct, bool warmingUp) {
+  if (!dustFrameCharacteristic) return;
+  uint8_t frame[11] = {0};
+  frame[0] = 0xA5;
+  frame[1] = dustFrameSequence++;
+  uint16_t dust = (uint16_t)constrain((int)lroundf(dustUgm3), 0, 1500);
+  frame[2] = dust & 0xff; frame[3] = dust >> 8;
+  frame[4] = (gasPct < 0 || !isfinite(gasPct)) ? 0xff : (uint8_t)constrain((int)lroundf(gasPct), 0, 100);
+  int16_t temp = (!isfinite(tempC)) ? (int16_t)-32768 : (int16_t)constrain((int)lroundf(tempC * 100.0f), -32767, 32767);
+  frame[5] = (uint8_t)(temp & 0xff); frame[6] = (uint8_t)(((uint16_t)temp) >> 8);
+  uint16_t humidity = (!isfinite(rhPct)) ? 0xffff : (uint16_t)constrain((int)lroundf(rhPct * 100.0f), 0, 10000);
+  frame[7] = humidity & 0xff; frame[8] = humidity >> 8;
+  frame[9] = (warmingUp ? 0x01 : 0x00) | ((gasPct >= 0 && isfinite(gasPct)) ? 0x02 : 0x00);
+  frame[10] = dustCrc8(frame, 10);
+  dustFrameCharacteristic->setValue(frame, sizeof(frame));
+  dustFrameCharacteristic->notify();
+}
