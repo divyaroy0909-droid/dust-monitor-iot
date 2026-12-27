@@ -6,7 +6,7 @@ Node backend stores the readings in MongoDB; a Python AI service runs a
 compliance monitor every 20 seconds and a LangGraph chatbot that answers from
 stored daily summaries, a glossary and the live readings.
 
-![Dashboard](Dashboard.png)
+![Dashboard](Dashboard)
 
 *The portal after connecting the device: live tiles with tags, the rolling
 live chart (dust on the left Y axis, gas % on the right), the daily summary
