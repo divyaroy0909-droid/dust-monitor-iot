@@ -6,22 +6,108 @@ Node backend stores the readings in MongoDB; a Python AI service runs a
 compliance monitor every 20 seconds and a LangGraph chatbot that answers from
 stored daily summaries, a glossary and the live readings.
 
-```
-ESP32 (BLE) ──▶ browser portal ──▶ Express API ──▶ MongoDB ──▶ AI service ──▶ AstraDB
-                  (React)            (JWT)          (readings)   (LangGraph)    (summaries)
-                                                                      │
-                                                                      ▼
-                                                              compliance alerts
-                                                              + chatbot answers
-```
+![Dashboard](dashboard.png)
+
+*The portal after connecting the device: live tiles with tags, the rolling
+live chart (dust on the left Y axis, gas % on the right), the daily summary
+from AstraDB, the compliance monitor with its alerts, and the Sahayak chatbot
+answering with a chart.*
 
 ---
 
-## 1. Repository layout
+## 1. What is on the screen
+
+| Section | What it shows |
+|---|---|
+| **Device link** | Scan & connect / Disconnect, BLE state (`disconnected` → `connected` → `receiving live data`), device name `DustMon-0001` |
+| **Tiles** | Dust µg/m³ (GOOD / MODERATE / HIGH / SEVERE), gas % (CLEAN / LITTLE / DETECTED / SEVERE), temperature °C, humidity % |
+| **Live readings** | Rolling chart of the last 40 readings — dust (blue, left axis) and gas % (orange, right axis), updated on every BLE frame |
+| **Daily summary** | Chart of daily mean dust from AstraDB + the latest summary sentence (written at IST day change) |
+| **Compliance monitor** | Current verdict (OK / WATCH / BREACH), the LLM narrative, scrollable alert history |
+| **Sahayak · assistant** | Chat: answers history, knowledge and readings questions; draws charts; refuses off-topic questions |
+
+The whole page fits one screen — the left column scrolls, the right column
+stacks the compliance panel over the chat, and alerts / summary / chat each
+have their own scroll area.
+
+---
+
+## 2. The prototype circuit
+
+![Circuit diagram](circuit.png)
+
+The build starts from a **30-pin ESP32 WROOM dev board** on a breadboard,
+powered over USB: the 5 V rail comes from the board's `VIN` pin for the two
+sensors that need it, and the 3.3 V pin feeds the DHT22.
+
+**Dust sensor — Sharp GP2Y1010AU0F (6 pins).** `V-LED` goes to 5 V through a
+150 Ω resistor; `LED` (the LED-drive pin) goes to **GPIO 25**; `Vo` goes to
+**GPIO 34**; `LED-GND` and `S-GND` go to the common ground; `Vcc` goes to 5 V.
+A **220 µF capacitor** sits across 5 V and GND right at the sensor, because the
+internal LED draws a short, sharp current pulse every 10 ms and the capacitor
+keeps that pulse from dipping the supply.
+
+**Gas sensor — MQ-135 (4 pins).** Heater `VCC` → 5 V, `GND` → ground. Its `A0`
+analog output is **not** wired straight to the board: it passes through a
+two-resistor divider first (the code assumes a ratio of 2.6) and then to
+**GPIO 35**. The divider matters — the MQ-135 output can rise above 3.3 V and
+the ESP32 pin would not survive it. `DO` is left unconnected.
+
+**DHT22 (4 pins).** `VCC` → 3.3 V, `GND` → ground, `DATA` → **GPIO 4** with a
+10 kΩ pull-up to 3.3 V (needed for the bare 4-pin package).
+
+**Status LED** — GPIO 2 (the onboard LED), driven by the sketch.
+
+Two decisions came out of getting it wrong first. The first wired build gave a
+flat **0.000 V** from the dust sensor on every reading, so the whole thing was
+stripped and re-wired stage by stage — power rails, then the LED side, then the
+analog output — and the LED-drive pin was moved to GPIO 25. And both analog
+inputs were kept on **ADC1** (GPIO 34 and 35) on purpose: ADC2 pins stop working
+as soon as the radio is on, and this device runs Bluetooth — an ADC2 pin would
+have silently stopped reading the moment BLE started.
+
+### Pin map
+
+| Signal | GPIO |
+|---|---|
+| dust LED drive (active LOW) | 25 |
+| dust Vo (analog, ADC1) | 34 |
+| MQ-135 A0 (analog, ADC1, via divider) | 35 |
+| DHT22 data | 4 |
+| status LED | 2 |
+
+The constants live at the top of `firmware/src/main.cpp`; `include/pins.h` and
+`include/config.h` are empty leftovers.
+
+---
+
+## 3. Prototype vs a reference-grade station
+
+This build is a **prototype**: cheap sensors, a 5-second cadence, a single
+compliance verdict. It is honest about what it can and cannot claim.
+
+| | This prototype | A reference-grade station |
+|---|---|---|
+| Dust | one optical-scattering value (GP2Y1010AU0F), a relative fine-particle proxy | optical particle counter that sizes particles → separate **PM1 / PM2.5 / PM10** |
+| Gas | MQ-135 — a relative **percent above the sensor's own baseline**, not selective | electrochemical cells per gas: NH₃, NO₂, SO₂, CO, O₃, with ppm/ppb calibration |
+| Temp / RH | DHT22 | calibrated, used to correct the dust reading |
+| Averaging | 1-minute window, 60-second spike check | CPCB 24-hour standards, 8 pollutants |
+| Calibration | self-learned clean-air baseline | reference instrument, scheduled calibration |
+
+What carries over unchanged: the architecture — `device → BLE → portal → API →
+MongoDB → AI service → AstraDB` — and every layer above the sensor. A better
+device only changes the sensing layer: a different sensor board, a wider frame
+(two more `uint16` fields for PM2.5 and PM10), and per-pollutant limits in
+`rules.py`. The portal, the compliance loop, the summaries and the chatbot do
+not change.
+
+---
+
+## 4. Repository layout
 
 ```
 firmware/          ESP32 firmware (PlatformIO): GP2Y1010 dust, MQ-135 gas, DHT22,
-                   NimBLE/Bluedroid GATT service, 11-byte frame every ~6 s
+                   BLE GATT service, 11-byte frame every ~5 s
 backend/           Node + Express API: auth (JWT), devices, ingest, readings  (port 5000)
 ai-service/        FastAPI + LangGraph: compliance monitor, chatbot          (port 8000)
 frontend/          React + Vite portal: sign-in, live BLE, charts, alerts, chat (port 5173)
@@ -31,7 +117,7 @@ BLE.md             the BLE contract (UUIDs + byte layout)
 
 ---
 
-## 2. Run locally
+## 5. Run locally
 
 ### 0. Prerequisites
 
@@ -61,7 +147,7 @@ Fill in the four blanks:
 | `ASTRADB_API_KEY` | AstraDB → Connect → Application Token (`AstraCS:…`, Database Administrator role) |
 | `ASTRADB_ENDPOINT` | AstraDB → Connect → API Endpoint (`https://<id>-<region>.apps.astra.datastax.com`) |
 
-Everything else has a working default (see §7).
+Everything else has a working default (see §10).
 
 ### 3. Backend
 
@@ -102,7 +188,7 @@ Open **http://localhost:5173**, sign in, **Scan & connect**, pick `DustMon-0001`
 
 ---
 
-## 3. Data flow, stage by stage
+## 6. Data flow, stage by stage
 
 | Stage | What happens | Where |
 |---|---|---|
@@ -117,11 +203,67 @@ Open **http://localhost:5173**, sign in, **Scan & connect**, pick `DustMon-0001`
 
 ---
 
-## 4. The agentic workflows (LangGraph)
+## 7. Firmware — how it runs inside the ESP32
+
+**Build and flash** (PlatformIO, folder `firmware/`):
+
+```powershell
+cd firmware
+pio run -t upload
+pio device monitor        # 115200 baud
+```
+
+`platformio.ini`: `espressif32@6.9.0`, board `esp32dev`, framework `arduino`,
+`lib_deps` = Adafruit DHT sensor library + Adafruit Unified Sensor.
+
+**The loop** (`src/main.cpp`):
+
+1. **Dust read** — 100 LED pulses (~1 s): pull GPIO 25 low, wait 280 µs, read the
+   analog pin, LED off for the rest of the 10 ms cycle (40 µs then 9480 µs).
+2. **Baseline** — the minimum Vo of the last 300 samples (~5 minutes) is the
+   clean-air baseline; the reading is the rise above it (`UG_PER_V 200`), then
+   an EMA (`DUST_EMA 0.25`).
+3. **Gas** — MQ-135 `Rs` from the divider-corrected voltage; percent above the
+   cleanest air seen (`MQ_AUTO_R0`); `MQ_DIV 2.6`, `MQ_RL 10 kΩ`, `MQ_VCC 5 V`.
+4. **DHT22** — temperature and humidity every 2 s.
+5. **Every 5 s (`AVG_SECONDS`)** — average the window, tag it, print the block,
+   and publish the BLE frame.
+
+**Bands** (same values the AI rules use): dust GOOD <100 · MODERATE <250 ·
+HIGH <400 · SEVERE ≥400 µg/m³; gas LITTLE <5 · DETECTED <20 · SEVERE ≥50 %.
+
+**Serial output** — three lines every 5 s:
+
+```
+DUST   420 ug/m3   SEVERE    Heavy dust - avoid staying here.
+GAS     63%        SEVERE    Strong gas - leave the area.
+AIR   27.4 C   58 %RH
+```
+
+`CSV_MODE = true` switches to one machine-readable line:
+`t_s,dust_ugm3,dust_tag,gas_pct,gas_tag,temp_c,rh_pct`.
+
+**Bluetooth** — `bleBegin(BLE_NAME)` in `setup()`, `blePublish(ugAvg, gasPct, tC, rh, warm)`
+at the end of each block. Change `BLE_NAME` per unit. The 11-byte frame:
+
+| byte | field |
+|---|---|
+| 0 | `0xA5` magic |
+| 1 | seq (wraps at 256) |
+| 2–3 | dust µg/m³ (u16) |
+| 4 | gas % (u8, 0xFF = no signal) |
+| 5–6 | temperature ×100 (i16, −32768 = none) |
+| 7–8 | humidity ×100 (u16, 0xFFFF = none) |
+| 9 | flags: bit0 warming up, bit1 gas valid |
+| 10 | CRC-8 over bytes 0–9 |
+
+---
+
+## 8. The agentic workflows (LangGraph)
 
 Two separate graphs, both in `ai-service/app/`.
 
-### 4.1 Compliance monitor — a LangGraph loop, every 20 seconds
+### 8.1 Compliance monitor — a LangGraph loop, every 20 seconds
 
 ```
 START → fetch → evaluate → explain → record → END
@@ -149,7 +291,7 @@ last LLM time, and the **day accumulator** (count, dust sum/max, gas max, watch/
 cycles). At the IST date change the accumulator is written to AstraDB
 `daily_summaries` and reset. On shutdown `flush_day()` writes the partial day.
 
-### 4.2 Chatbot — self-retrieval, `POST /api/chat`
+### 8.2 Chatbot — self-retrieval, `POST /api/chat`
 
 ```
 START → classify ──(irrelevant)──▶ refuse → END
@@ -185,7 +327,7 @@ Every user and assistant message is stored in AstraDB `chat_messages`.
 Series 0 is drawn on the left Y axis, series 1 on the right Y axis (dust left,
 gas % right), each scaled to its own max.
 
-### 4.3 AstraDB collections
+### 8.3 AstraDB collections
 
 | Collection | Written by | Holds |
 |---|---|---|
@@ -197,7 +339,9 @@ Collections are created on first run.
 
 ---
 
-## 5. AI service API
+## 9. APIs
+
+### AI service (FastAPI, port 8000)
 
 | Method | Path | Purpose |
 |---|---|---|
@@ -209,7 +353,7 @@ Collections are created on first run.
 | POST | `/api/chat` | `{ "message": "...", "deviceId": "DustMon-0001" }` → answer, sources, intent, chart |
 | GET | `/api/chat/history?deviceId=&limit=` | stored messages |
 
-## 6. Backend API (Node)
+### Backend (Node, port 5000)
 
 - `POST /api/auth/register`, `POST /api/auth/login`, `GET /api/auth/me`
 - `GET /api/devices`, `POST /api/devices/register`
@@ -219,7 +363,7 @@ All device and reading endpoints need a `Bearer` token; readings are scoped to t
 
 ---
 
-## 7. Configuration (`.env`)
+## 10. Configuration (`.env`)
 
 | Variable | Default | Meaning |
 |---|---|---|
@@ -243,40 +387,7 @@ Frontend overrides (optional, `frontend/.env`): `VITE_API_URL` (default
 
 ---
 
-## 8. Portal (what is on screen)
-
-- **Device link** — Scan & connect / Disconnect, BLE status
-- **Tiles** — dust µg/m³, gas %, temperature, humidity with tags
-- **Live readings** — rolling chart of the last 40 readings (dust + gas)
-- **Daily summary** — chart of the last days from AstraDB + the latest summary text
-- **Compliance monitor** — current verdict, narrative, scrollable alerts list
-- **Sahayak (assistant)** — chat with charts; starter questions are compact chips
-
-The page fits one screen: the left column scrolls, the right column stacks the
-compliance panel over the chat, alerts and summary have their own scroll areas.
-
----
-
-## 9. BLE protocol (firmware)
-
-- Device name `DustMon-0001`, service `6d757374-0000-4d6f-6e00-000000000000`,
-  notify characteristic `6d757374-0001-4d6f-6e00-000000000001`
-- 11-byte frame, little-endian, CRC-8 poly 0x07:
-
-| byte | field |
-|---|---|
-| 0 | `0xA5` magic |
-| 1 | seq (wraps at 256) |
-| 2–3 | dust µg/m³ (u16) |
-| 4 | gas % (u8, 0xFF = no signal) |
-| 5–6 | temperature ×100 (i16, −32768 = none) |
-| 7–8 | humidity ×100 (u16, 0xFFFF = none) |
-| 9 | flags: bit0 warming up, bit1 gas valid |
-| 10 | CRC-8 over bytes 0–9 |
-
----
-
-## 10. Notes and limits
+## 11. Notes and limits
 
 - Web Bluetooth needs HTTPS or `http://localhost`, Chrome/Edge desktop or Chrome
   Android. Not Safari, not Firefox, not iOS.
